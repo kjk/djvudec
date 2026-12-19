@@ -2963,6 +2963,9 @@ const int16_t djvu_iw44_zigzag[1024] = {
 };
 
 #include <limits.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3009,7 +3012,7 @@ static const int iwquant[16] = {
 typedef struct {
     djvu_ctx *ctx;
     iw_map *map;
-    int8_t coeff_state[256];
+    unsigned eligible;
     int8_t bucket_state[16];
     uint8_t ctx_start[32];
     uint8_t ctx_bucket[10][8];
@@ -3661,21 +3664,17 @@ static int is_null_slice(iw_codec *c, int bit, int band)
     int i, thr;
     (void)bit;
     if (band == 0) {
-        int is_null = 1;
+        unsigned mask = 0;
         for (i = 0; i < 16; i++) {
             int threshold = c->quant_low[i];
-            c->coeff_state[i] = 1;
-            if (threshold > 0 && threshold < 32768) {
-                is_null = 0;
-                c->coeff_state[i] = 0;
-            }
+            if (threshold > 0 && threshold < 32768) mask |= 1u << i;
         }
-        return is_null;
+        c->eligible = mask;
+        return mask == 0;
     }
     thr = c->quant_high[band];
     if (thr <= 0 || thr >= 32768) return 1;
-    for (i = 0; i < (band_size[band] << 4); i++)
-        c->coeff_state[i] = 0;
+    c->eligible = 0xffffu;
     return 0;
 }
 
@@ -3752,44 +3751,66 @@ static inline int iw_zp_dec_iw(djvu_zp *DJVU_RESTRICT zp,
     return 0;
 }
 
+static inline unsigned iw_active_mask(const int16_t *p)
+{
+#ifdef DJVU_IW44_SSE2
+    __m128i lo = _mm_loadu_si128((const __m128i *)p);
+    __m128i hi = _mm_loadu_si128((const __m128i *)(p + 8));
+
+    __m128i zeros = _mm_cmpeq_epi8(_mm_packs_epi16(lo, hi), _mm_setzero_si128());
+    return (unsigned)_mm_movemask_epi8(zeros) ^ 0xffffu;
+#else
+    unsigned mask = 0;
+    int i;
+    for (i = 0; i < 16; i++) mask |= (unsigned)(p[i] != 0) << i;
+    return mask;
+#endif
+}
+
+static inline int iw_first_bit(unsigned mask)
+{
+#ifdef _MSC_VER
+    unsigned long index;
+    _BitScanForward(&index, mask);
+    return (int)index;
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(mask);
+#else
+    int i = 0;
+    while (!(mask & 1)) { mask >>= 1; i++; }
+    return i;
+#endif
+}
+
+static inline int iw_count16(unsigned x)
+{
+    x -= (x >> 1) & 0x5555u;
+    x = (x & 0x3333u) + ((x >> 2) & 0x3333u);
+    x = (x + (x >> 4)) & 0x0f0fu;
+    return (int)((x + (x >> 8)) & 31u);
+}
+
 static void decode_buckets(iw_codec *c, djvu_zp *zp, int bit, int band,
                            iw_block *blk, int fbucket, int nbucket)
 {
     int thres = c->quant_high[band];
     int bbstate = 0;
-    int8_t *DJVU_RESTRICT cstate = c->coeff_state;
+    unsigned active[16];
+    const unsigned eligible = c->eligible;
     int8_t *DJVU_RESTRICT bstate = c->bucket_state;
     int16_t *pbuck[16];
-    int cidx = 0, buckno, i;
+    int buckno, i;
     uint32_t a, fence;
     const int band0 = (band == 0);
 
     (void)bit;
 
-    for (buckno = 0; buckno < nbucket; buckno++)
-        pbuck[buckno] = blk->buckets[fbucket + buckno];
-
-    for (buckno = 0; buckno < nbucket; buckno++, cidx += 16) {
-        int bstatetmp = 0;
-        int16_t *pcoeff = pbuck[buckno];
-        if (pcoeff == NULL) {
-            bstatetmp = 8;
-        } else if (!band0) {
-
-            for (i = 0; i < 16; i++) {
-                int cstatetmp = pcoeff[i] != 0 ? 2 : 8;
-                cstate[cidx + i] = (int8_t)cstatetmp;
-                bstatetmp |= cstatetmp;
-            }
-        } else {
-            for (i = 0; i < 16; i++) {
-                int cstatetmp = cstate[cidx + i] & 1;
-                if (cstatetmp == 0)
-                    cstatetmp |= (pcoeff[i] != 0) ? 2 : 8;
-                cstate[cidx + i] = (int8_t)cstatetmp;
-                bstatetmp |= cstatetmp;
-            }
-        }
+    for (buckno = 0; buckno < nbucket; buckno++) {
+        int16_t *p = blk->buckets[fbucket + buckno];
+        unsigned mask = p ? iw_active_mask(p) & eligible : 0;
+        int bstatetmp = (mask ? 2 : 0) | (mask != eligible ? 8 : 0);
+        pbuck[buckno] = p;
+        active[buckno] = mask;
         bstate[buckno] = (int8_t)bstatetmp;
         bbstate |= bstatetmp;
     }
@@ -3826,11 +3847,12 @@ static void decode_buckets(iw_codec *c, djvu_zp *zp, int bit, int band,
     }
 
     if ((bbstate & 4) != 0) {
-        cidx = 0;
-        for (buckno = 0; buckno < nbucket; buckno++, cidx += 16) {
+        for (buckno = 0; buckno < nbucket; buckno++) {
             if ((bstate[buckno] & 4) != 0) {
                 int16_t *pcoeff = pbuck[buckno];
-                int gotcha = 0, maxgotcha = 7;
+
+                unsigned pending = eligible ^ active[buckno];
+                int gotcha = iw_count16(pending);
                 if (pcoeff == NULL) {
                     pcoeff = block_get_init(c->ctx, c->map, blk, fbucket + buckno);
                     pbuck[buckno] = pcoeff;
@@ -3839,60 +3861,49 @@ static void decode_buckets(iw_codec *c, djvu_zp *zp, int bit, int band,
                         zp->fence = fence;
                         return;
                     }
-                    for (i = 0; i < 16; i++)
-                        if ((cstate[cidx + i] & 1) == 0) cstate[cidx + i] = 8;
                 }
-                for (i = 0; i < 16; i++)
-                    if ((cstate[cidx + i] & 8) != 0) gotcha++;
-                for (i = 0; i < 16; i++) {
-                    if ((cstate[cidx + i] & 8) != 0) {
-                        int ctx, coeff, halfthres;
+                for (; pending; pending &= pending - 1) {
+                    int ctx = gotcha < 7 ? gotcha : 7;
+                    i = iw_first_bit(pending);
+                    if ((bstate[buckno] & 2) != 0) ctx |= 8;
+                    if (iw_zp_dec(zp, &a, &fence, &c->ctx_start[ctx]) != 0) {
                         int t = band0 ? c->quant_low[i] : thres;
-                        ctx = (gotcha >= maxgotcha) ? maxgotcha : gotcha;
-                        if ((bstate[buckno] & 2) != 0) ctx |= 8;
-                        if (iw_zp_dec(zp, &a, &fence, &c->ctx_start[ctx]) != 0) {
-                            cstate[cidx + i] |= 4;
-                            halfthres = t >> 1;
-                            coeff = (t + halfthres) - (halfthres >> 2);
-                            {
-                                int neg = -iw_zp_dec_iw(zp, &a, &fence);
-                                pcoeff[i] = (int16_t)((coeff ^ neg) - neg);
-                            }
-                        }
-                        if ((cstate[cidx + i] & 4) != 0) gotcha = 0;
-                        else if (gotcha > 0) gotcha--;
-                    }
+                        int halfthres = t >> 1;
+                        int coeff = (t + halfthres) - (halfthres >> 2);
+                        int neg = -iw_zp_dec_iw(zp, &a, &fence);
+                        pcoeff[i] = (int16_t)((coeff ^ neg) - neg);
+                        gotcha = 0;
+                    } else if (gotcha > 0) gotcha--;
                 }
             }
         }
     }
 
     if ((bbstate & 2) != 0) {
-        cidx = 0;
-        for (buckno = 0; buckno < nbucket; buckno++, cidx += 16) {
+        for (buckno = 0; buckno < nbucket; buckno++) {
             if ((bstate[buckno] & 2) != 0) {
                 int16_t *pcoeff = pbuck[buckno];
-                for (i = 0; i < 16; i++) {
-                    if ((cstate[cidx + i] & 2) != 0) {
-                        int coeff = pcoeff[i];
-                        int t = band0 ? c->quant_low[i] : thres;
-                        if (coeff < 0) coeff = -coeff;
-                        if (coeff <= (3 * t)) {
-                            coeff += (t >> 2);
-                            if (iw_zp_dec(zp, &a, &fence, &c->ctx_mant) != 0)
-                                coeff += (t >> 1);
-                            else
-                                coeff = (coeff - t) + (t >> 1);
-                        } else {
-                            if (iw_zp_dec_iw(zp, &a, &fence) != 0)
-                                coeff += (t >> 1);
-                            else
-                                coeff = (coeff - t) + (t >> 1);
-                        }
-                        {
-                            int neg = -(pcoeff[i] < 0);
-                            pcoeff[i] = (int16_t)((coeff ^ neg) - neg);
-                        }
+                unsigned mask;
+                for (mask = active[buckno]; mask; mask &= mask - 1) {
+                    i = iw_first_bit(mask);
+                    int coeff = pcoeff[i];
+                    int t = band0 ? c->quant_low[i] : thres;
+                    if (coeff < 0) coeff = -coeff;
+                    if (coeff <= (3 * t)) {
+                        coeff += (t >> 2);
+                        if (iw_zp_dec(zp, &a, &fence, &c->ctx_mant) != 0)
+                            coeff += (t >> 1);
+                        else
+                            coeff = (coeff - t) + (t >> 1);
+                    } else {
+                        if (iw_zp_dec_iw(zp, &a, &fence) != 0)
+                            coeff += (t >> 1);
+                        else
+                            coeff = (coeff - t) + (t >> 1);
+                    }
+                    {
+                        int neg = -(pcoeff[i] < 0);
+                        pcoeff[i] = (int16_t)((coeff ^ neg) - neg);
                     }
                 }
             }
