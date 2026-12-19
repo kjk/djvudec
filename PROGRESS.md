@@ -137,6 +137,14 @@ wavelet paths, caching, and multithreading are impl details, not features.
 NB: we render INFO rotation (render.c, `image_rotate_cw`); the C# port does not.
 
 ## Change log (most recent first)
+- IW44 coefficient masks. Winperf on test043C page 5 attributed 61.8% of
+  render samples to decode_buckets itself. Snapshot each bucket's nonzero
+  coefficients with SSE2 or a scalar loop, then visit start and refinement
+  bits in stream order. MSVC x64, alternating builds on one logical CPU,
+  median of 12 warmed renders per build: test043C p5 148.76 to 128.11 ms
+  (-13.9%), p1 147.07 to 131.06 ms (-10.9%). Five compound pages ranged
+  from -1.5% to +2.6%. All 2464 CI corpus renders passed, and 32 renders
+  across subsamples 1-4 matched the baseline byte-for-byte.
 - Text zones use the current zone's type to resolve sibling offsets, including
   regions (PR #1). `cmd/tests.ts` checks consecutive regions and mixed region/line
   siblings against coordinates verified with DjVuLibre's `djvused print-txt`.
