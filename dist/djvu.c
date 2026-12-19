@@ -7862,16 +7862,15 @@ static int parse_zone(zparse *z, djvu_text_zone *out,
         y = (parent->y + parent->h) - (y + h);
         toff += parent_toff;
     } else {
-        if (sib->type == DJVU_ZONE_PAGE || sib->type == DJVU_ZONE_PARAGRAPH ||
-            sib->type == DJVU_ZONE_LINE) {
+
+        if (type == DJVU_ZONE_PAGE || type == DJVU_ZONE_PARAGRAPH ||
+            type == DJVU_ZONE_LINE) {
             x += sib->x;
             y = sib->y - (y + h);
-        } else if (sib->type == DJVU_ZONE_COLUMN || sib->type == DJVU_ZONE_WORD ||
-                   sib->type == DJVU_ZONE_CHAR) {
+        } else {
             x += sib->x + sib->w;
             y += sib->y;
         }
-
         toff += sib_toff + sib_tlen;
     }
 
