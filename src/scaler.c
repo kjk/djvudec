@@ -17,6 +17,55 @@
 #define FRACSIZE2 (FRACSIZE >> 1)
 #define FRACMASK (FRACSIZE - 1)
 
+#ifndef DJVU_SCALER_NEON
+static const uint8_t scaler_phase3[3] = { 0, 6, 11 };
+#endif
+static const uint8_t scaler_phase4[4] = { 2, 6, 10, 14 };
+static const uint8_t scaler_phase12[12] = { 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14 };
+
+#if defined(DJVU_SCALER_SSE2) && (defined(_M_X64) || defined(_M_IX86) || \
+    defined(__x86_64__) || defined(__i386__))
+#include <tmmintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define SCALER_SSSE3 __attribute__((target("ssse3")))
+#elif defined(_MSC_VER)
+#define SCALER_SSSE3
+#endif
+#endif
+
+#ifdef SCALER_SSSE3
+/* Each shuffle selects eight pairs of adjacent RGB samples. PMADDUBSW
+   blends each pair with weights (16-f, f), so the sum is at most 4080. */
+typedef struct {
+    uint8_t index[6][16], weight[6][16];
+} scaler_shuffle;
+
+static scaler_shuffle shuffle3, shuffle4, shuffle12;
+static int scaler_has_ssse3;
+
+static void scaler_make_shuffle(scaler_shuffle *t, const uint8_t *phase, int n)
+{
+    int k, i;
+    for (k = 0; k < 6; k++) {
+        /* Three stores cover 48 bytes at 4x or 36 at 3x and 12x.
+           Overlap the last store in the 36-byte case. */
+        int start = k * 8 - (k >= 4 && n != 4 ? 12 : 0);
+        for (i = 0; i < 8; i++) {
+            int j = start + i;
+            int a = (j / 3 / n) * 3 + j % 3;
+            int f = phase[(j / 3) % n];
+            t->index[k][2*i] = (uint8_t)a;
+            t->index[k][2*i+1] = (uint8_t)(a + 3);
+            t->weight[k][2*i] = (uint8_t)(16 - f);
+            t->weight[k][2*i+1] = (uint8_t)f;
+        }
+    }
+}
+#endif
+
 static short s_interp[FRACSIZE][512];
 static uint32_t s_interp3_delta[512];
 static int s_interp_ready = 0;
@@ -25,6 +74,20 @@ static void prepare_interp(void)
 {
     int i, j;
     if (s_interp_ready) return;
+#ifdef SCALER_SSSE3
+#ifdef _MSC_VER
+    {
+        int regs[4];
+        __cpuid(regs, 1);
+        scaler_has_ssse3 = regs[2] & (1 << 9);
+    }
+#else
+    scaler_has_ssse3 = __builtin_cpu_supports("ssse3");
+#endif
+    scaler_make_shuffle(&shuffle3, scaler_phase3, 3);
+    scaler_make_shuffle(&shuffle4, scaler_phase4, 4);
+    scaler_make_shuffle(&shuffle12, scaler_phase12, 12);
+#endif
     for (i = 0; i < FRACSIZE; i++) {
         short *d = &s_interp[i][256];
         for (j = -256; j < 256; j++)
@@ -199,6 +262,9 @@ static void scaler_expand_periodic(const uint8_t *src, int w, int outw,
 /* Bytes of scratch scaler_expand_periodic needs for a w-pixel source row. */
 static size_t expand_scratch_size(int w, int nphase)
 {
+#ifdef SCALER_SSSE3
+    if (scaler_has_ssse3) return 0;
+#endif
     return (size_t)nphase * ((size_t)w * 3 + 4);
 }
 
@@ -210,9 +276,7 @@ static void scaler_expand_row3(const uint8_t *src, int w, int outw, uint8_t *dst
                                uint8_t *scratch)
 {
 #ifndef DJVU_SCALER_NEON
-    /* x86 (and anything without NEON): per-phase SIMD lerp + interleave */
-    static const uint8_t phase[3] = { 0, 6, 11 };
-    scaler_expand_periodic(src, w, outw, 1, phase, 3, dst, scratch);
+    scaler_expand_periodic(src, w, outw, 1, scaler_phase3, 3, dst, scratch);
 #else
     const uint8_t *last;
     uint8_t *d = dst;
@@ -341,12 +405,44 @@ static void scaler_interp_row(const uint8_t *lower, const uint8_t *upper,
 }
 
 #ifndef DJVU_SCALER_NEON_TABLE
+#ifdef SCALER_SSSE3
+static inline SCALER_SSSE3 __m128i scaler_blend8(__m128i src, const scaler_shuffle *t, int k)
+{
+    __m128i idx = _mm_loadu_si128((const __m128i *)t->index[k]);
+    __m128i weights = _mm_loadu_si128((const __m128i *)t->weight[k]);
+    __m128i sum = _mm_maddubs_epi16(_mm_shuffle_epi8(src, idx), weights);
+    return _mm_srli_epi16(_mm_add_epi16(sum, _mm_set1_epi16(8)), 4);
+}
+
+static SCALER_SSSE3 int scaler_expand_ssse3(const uint8_t *src, int w, int full,
+                                            int n, uint8_t *dst)
+{
+    const scaler_shuffle *t = n == 3 ? &shuffle3 : n == 4 ? &shuffle4 : &shuffle12;
+    int step = n == 12 ? 1 : 4;
+    int bytes = step * n * 3;
+    int sx;
+    /* A 16-byte load requires at least six RGB pixels left in this row. */
+    for (sx = 0; sx + step <= full && sx + 6 <= w; sx += step) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(src + (size_t)sx * 3));
+        __m128i a = _mm_packus_epi16(scaler_blend8(v, t, 0), scaler_blend8(v, t, 1));
+        __m128i b = _mm_packus_epi16(scaler_blend8(v, t, 2), scaler_blend8(v, t, 3));
+        __m128i c = _mm_packus_epi16(scaler_blend8(v, t, 4), scaler_blend8(v, t, 5));
+        _mm_storeu_si128((__m128i *)dst, a);
+        _mm_storeu_si128((__m128i *)(dst + 16), b);
+        _mm_storeu_si128((__m128i *)(dst + bytes - 16), c);
+        dst += bytes;
+    }
+    return sx;
+}
+#endif
+
 /* Horizontal bilinear expansion by an integer factor whose prepare_coord
    phases repeat for every source pair: `head` copies of src[0], then for
    each source pair (a, b) the outputs a + ((b - a) * phase[k] + 8) >> 4 for
    k = 0..nphase-1, then the last pixel replicated up to outw (the clamped
    trailing samples). Same arithmetic as the scalar loops it replaces.
-   Each phase is computed for the whole row with scaler_interp_row (SSE2 /
+   SSSE3 computes the output directly. Otherwise each phase is computed
+   for the whole row with scaler_interp_row (SSE2 /
    NEON); the phases are then interleaved into dst with 4-byte copies (each
    copy's 4th byte is overwritten by the next output, the last output uses a
    3-byte copy so nothing past the row is written). Previously every output
@@ -367,6 +463,13 @@ static void scaler_expand_periodic(const uint8_t *src, int w, int outw,
     }
     full = npairs > 0 ? (outw - x) / nphase : 0;
     if (full > npairs) full = npairs;
+#ifdef SCALER_SSSE3
+    if (scaler_has_ssse3) {
+        full = scaler_expand_ssse3(src, w, full, nphase, d);
+        x += full * nphase;
+        d += (size_t)full * nphase * 3;
+    } else
+#endif
     if (full > 0) {
         size_t plen = (size_t)full * 3;
         uint8_t *sp = scratch;
@@ -398,7 +501,7 @@ static void scaler_expand_periodic(const uint8_t *src, int w, int outw,
         }
         x += full * nphase;
     }
-    if (full < npairs) {                  /* partial last group */
+    for (; full < npairs && x < outw; full++) { /* remaining pairs and partial group */
         const uint8_t *a = src + (size_t)full * 3;
         const uint8_t *b = a + 3;
         int ar = a[0], ag = a[1], ab = a[2];
@@ -428,13 +531,15 @@ static int scaler_scale_red3_into(scaler *s, const djvu_cpix *in,
     djvu_ctx *ctx = s->ctx;
     int w = s->inw, h = s->inh, outw = s->outw;
     size_t row = (size_t)w * 3;
+    size_t scratch_size = expand_scratch_size(w, 3);
     uint8_t *tmp, *scratch;
     const uint8_t *last;
     int y, vtail = s->outh - (3 * h - 2);
 
     tmp = (uint8_t *)djvu_alloc(ctx, row);
-    scratch = (uint8_t *)djvu_alloc(ctx, expand_scratch_size(w, 3));
-    if (!tmp || !scratch) { djvu_free(ctx, tmp); djvu_free(ctx, scratch); return -1; }
+    if (!tmp) return -1;
+    scratch = scratch_size ? (uint8_t *)djvu_alloc(ctx, scratch_size) : NULL;
+    if (scratch_size && !scratch) { djvu_free(ctx, tmp); return -1; }
 
     scaler_expand_row3(in->d, w, outw,
                        scaler_dest_row(dst0, stride, s->outh, topdown, 0), scratch);
@@ -527,11 +632,8 @@ static void scaler_expand_row4(const uint8_t *src, int w, int outw, uint8_t *dst
                                uint8_t *scratch)
 {
 #ifndef DJVU_SCALER_NEON_TABLE
-    /* no 16-lane table lookup here: per-phase SIMD lerp + interleave */
-    static const uint8_t pphase[4] = { 2, 6, 10, 14 };
-    scaler_expand_periodic(src, w, outw, 2, pphase, 4, dst, scratch);
+    scaler_expand_periodic(src, w, outw, 2, scaler_phase4, 4, dst, scratch);
 #else
-    static const uint8_t phase[4] = { 2, 6, 10, 14 };
     int x = 0, sx, k, groups;
     const uint8_t *last = src + (size_t)(w - 1) * 3;
 
@@ -584,7 +686,7 @@ static void scaler_expand_row4(const uint8_t *src, int w, int outw, uint8_t *dst
         int ar = a[0], ag = a[1], ab = a[2];
         int dr = b[0] - ar, dg = b[1] - ag, db = b[2] - ab;
         for (k = 0; k < 4 && x < outw; k++, x++) {
-            int hf = phase[k];
+            int hf = scaler_phase4[k];
             dst[0] = (uint8_t)(ar + ((dr * hf + FRACSIZE2) >> FRACBITS));
             dst[1] = (uint8_t)(ag + ((dg * hf + FRACSIZE2) >> FRACBITS));
             dst[2] = (uint8_t)(ab + ((db * hf + FRACSIZE2) >> FRACBITS));
@@ -603,12 +705,8 @@ static void scaler_expand_row12(const uint8_t *src, int w, int outw, uint8_t *ds
                                uint8_t *scratch)
 {
 #ifndef DJVU_SCALER_NEON_TABLE
-    /* no 16-lane table lookup here: per-phase SIMD lerp + interleave */
-    static const uint8_t pphase[12] = { 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14 };
-    scaler_expand_periodic(src, w, outw, 5, pphase, 12, dst, scratch);
+    scaler_expand_periodic(src, w, outw, 5, scaler_phase12, 12, dst, scratch);
 #else
-    static const uint8_t phase[12] =
-        { 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14 };
     int x = 0, sx, k, groups;
     const uint8_t *last = src + (size_t)(w - 1) * 3;
 
@@ -661,7 +759,7 @@ static void scaler_expand_row12(const uint8_t *src, int w, int outw, uint8_t *ds
         int ar = a[0], ag = a[1], ab = a[2];
         int dr = b[0] - ar, dg = b[1] - ag, db = b[2] - ab;
         for (k = 0; k < 12 && x < outw; k++, x++) {
-            int hf = phase[k];
+            int hf = scaler_phase12[k];
             dst[0] = (uint8_t)(ar + ((dr * hf + FRACSIZE2) >> FRACBITS));
             dst[1] = (uint8_t)(ag + ((dg * hf + FRACSIZE2) >> FRACBITS));
             dst[2] = (uint8_t)(ab + ((db * hf + FRACSIZE2) >> FRACBITS));
@@ -711,8 +809,11 @@ static int scaler_scale_into(scaler *s, const djvu_cpix *in,
     lbuf = (uint8_t *)djvu_alloc(ctx, (size_t)(bufw + 2) * 3 + 4);
     if (!lbuf) goto done;
     if (grouped) {
-        scratch = (uint8_t *)djvu_alloc(ctx, expand_scratch_size(bufw, s->hnum));
-        if (!scratch) goto done;
+        size_t size = expand_scratch_size(bufw, s->hnum);
+        if (size) {
+            scratch = (uint8_t *)djvu_alloc(ctx, size);
+            if (!scratch) goto done;
+        }
     } else {
         hoff = (uint32_t *)djvu_alloc(ctx, sizeof(uint32_t) * (size_t)s->outw);
         hph = (uint8_t *)djvu_alloc(ctx, ob + 16);

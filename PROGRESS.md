@@ -137,6 +137,15 @@ wavelet paths, caching, and multithreading are impl details, not features.
 NB: we render INFO rotation (render.c, `image_rotate_cw`); the C# port does not.
 
 ## Change log (most recent first)
+- SSSE3 horizontal background scaling. Winperf attributed 33% of samples
+  on test023C p1 to scaler_expand_periodic including callees. Shuffle RGB
+  neighbours into pairs and blend directly in output order for 3x, 4x and
+  12x, skipping phase scratch storage. Runtime detection retains the SSE2
+  fallback. Alternating MSVC builds on one logical CPU (median of 12 warmed
+  renders each), p1 of test023C/003C/005C/008C/033C/009C took 11.8%, 19.2%,
+  30.0%, 10.4%, 6.5% and 21.0% less time. Unpinned repeats on the first
+  three saved 8.2%, 15.8% and 15.1%. All 2464 CI renders passed. Under ASan
+  159702 rows matched the fallback across widths 1-129 and clipped outputs.
 - IW44 coefficient masks. Winperf on test043C page 5 attributed 61.8% of
   render samples to decode_buckets itself. Snapshot each bucket's nonzero
   coefficients with SSE2 or a scalar loop, then visit start and refinement
