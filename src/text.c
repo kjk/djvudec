@@ -125,16 +125,16 @@ static int parse_zone(zparse *z, djvu_text_zone *out,
         y = (parent->y + parent->h) - (y + h);
         toff += parent_toff;
     } else {
-        if (sib->type == DJVU_ZONE_PAGE || sib->type == DJVU_ZONE_PARAGRAPH ||
-            sib->type == DJVU_ZONE_LINE) {
+        /* As in DjVuLibre's DjVuTXT::Zone::decode, the type of this zone (not
+           of the sibling, they can differ) selects how it is placed. */
+        if (type == DJVU_ZONE_PAGE || type == DJVU_ZONE_PARAGRAPH ||
+            type == DJVU_ZONE_LINE) {
             x += sib->x;
             y = sib->y - (y + h);
-        } else if (sib->type == DJVU_ZONE_COLUMN || sib->type == DJVU_ZONE_WORD ||
-                   sib->type == DJVU_ZONE_CHAR) {
+        } else { /* column, region, word, char */
             x += sib->x + sib->w;
             y += sib->y;
         }
-        /* (Region siblings leave x,y unadjusted, matching DjvuNet) */
         toff += sib_toff + sib_tlen;
     }
 
