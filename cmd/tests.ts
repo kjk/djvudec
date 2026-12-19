@@ -592,6 +592,23 @@ ${corpusSummary()}`
   );
 }
 
+// PR #1. Plain text comparisons miss misplaced boxes. This TXTa page has
+// consecutive regions and both transitions between a region and a line.
+// Expected boxes come from djvused print-txt, flipped to top-down coordinates.
+function checkZoneSiblings() {
+  const file = join(ROOT, "test", "zone-siblings.djvu");
+  const result = Bun.spawnSync([TEST, "-zones", file], { env: { ...process.env, ...asanEnv() } });
+  const actual = result.stdout.toString().replaceAll("\r\n", "\n").trim();
+  const expected = `page [0,0 100x100]
+  region [10,10 20x10]
+  region [35,8 20x10]
+  line [15,28 20x10]
+  region [40,30 20x10]`;
+  if (result.exitCode !== 0 || actual !== expected) {
+    throw new Error(`zone-siblings.djvu failed\n${result.stderr}\nExpected\n${expected}\nGot\n${actual}`);
+  }
+}
+
 async function main(): Promise<number> {
   await getDeps();
   ASAN = process.argv.includes("-asan");
@@ -645,6 +662,7 @@ async function main(): Promise<number> {
   // -asan: verify under a clang + AddressSanitizer build to catch memory bugs.
   TEST = ASAN ? await buildAsan() : await build(useClang);
   if (ASAN) console.log("running under AddressSanitizer (out/clang_asan)");
+  checkZoneSiblings();
 
   let m = 0,
     overlap = 0,

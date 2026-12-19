@@ -137,6 +137,9 @@ wavelet paths, caching, and multithreading are impl details, not features.
 NB: we render INFO rotation (render.c, `image_rotate_cw`); the C# port does not.
 
 ## Change log (most recent first)
+- Text zones use the current zone's type to resolve sibling offsets, including
+  regions (PR #1). `cmd/tests.ts` checks consecutive regions and mixed region/line
+  siblings against coordinates verified with DjVuLibre's `djvused print-txt`.
 - IW44 rejects codec minor > 2 before building the coefficient map, matching
   DjVuLibre (`IWCODEC_MINOR`) and DjvuNet (`MinorVersion`). A fuzz slow-unit
   (minor 0xc2, 23359×50774, 100 slices, 575 bytes) otherwise allocated three

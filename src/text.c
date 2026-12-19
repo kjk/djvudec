@@ -97,7 +97,7 @@ static void free_zone_kids(djvu_ctx *ctx, djvu_text_zone *z);
 #define DJVU_ZONE_MIN_BYTES 17
 
 /* Parse one zone into *out (coords kept bottom-up here), resolving offsets
-   relative to its parent / previous sibling exactly as DjvuNet TextZone does.
+   relative to its parent or previous sibling as in DjVuLibre's DjVuTXT::Zone::decode.
    Returns 0 on success. */
 static int parse_zone(zparse *z, djvu_text_zone *out,
                       const djvu_text_zone *parent, const djvu_text_zone *sib,
@@ -117,7 +117,6 @@ static int parse_zone(zparse *z, djvu_text_zone *out,
     tlen = djvu_br_u24be(&z->br);
     if (z->br.failed) return -1;
 
-    /* ResolveOffsets (DjvuNet TextZone.ResolveOffsets), bottom-up coords */
     if (parent == NULL && sib == NULL) {
         /* absolute (page zone) */
     } else if (sib == NULL) {
@@ -125,8 +124,7 @@ static int parse_zone(zparse *z, djvu_text_zone *out,
         y = (parent->y + parent->h) - (y + h);
         toff += parent_toff;
     } else {
-        /* As in DjVuLibre's DjVuTXT::Zone::decode, the type of this zone (not
-           of the sibling, they can differ) selects how it is placed. */
+        /* Siblings can differ in type. The current zone selects the anchor. */
         if (type == DJVU_ZONE_PAGE || type == DJVU_ZONE_PARAGRAPH ||
             type == DJVU_ZONE_LINE) {
             x += sib->x;
